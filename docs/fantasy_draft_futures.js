@@ -2064,9 +2064,50 @@
     return out;
   }
 
+  /** Leave-one-out driver over horizon h; xGames≡0 → Games (degenerate product). */
+  function attributeDriver(a, h) {
+    if (!a || !a.prev) return (a && a.delta && a.delta.driver) || null;
+    const n = Math.max(0, h | 0);
+    if (!n) return (a.delta && a.delta.driver) || null;
+    const slice = (arr) => {
+      const out = [];
+      for (let i = 0; i < n; i++) out.push(Number(arr && arr[i]) || 0);
+      return out;
+    };
+    const pl = slice(a.probListed);
+    const xg = slice(a.xGames);
+    const xa = slice(a.xAvg);
+    const pl0 = slice(a.prev.probListed);
+    const xg0 = slice(a.prev.xGames);
+    const xa0 = slice(a.prev.xAvg);
+    const sum = (xs) => xs.reduce((s, v) => s + v, 0);
+    if (sum(xg) <= 1e-9) return "xGames";
+    const prodSum = (a1, a2, a3) => {
+      let s = 0;
+      for (let i = 0; i < n; i++) s += a1[i] * a2[i] * a3[i];
+      return s;
+    };
+    const cur = prodSum(pl, xg, xa);
+    const ds = {
+      probListed: Math.abs(cur - prodSum(pl0, xg, xa)),
+      xGames: Math.abs(cur - prodSum(pl, xg0, xa)),
+      xAvg: Math.abs(cur - prodSum(pl, xg, xa0))
+    };
+    let best = "probListed";
+    let bestV = -1;
+    Object.keys(ds).forEach((k) => {
+      if (ds[k] > bestV) {
+        bestV = ds[k];
+        best = k;
+      }
+    });
+    return best;
+  }
+
   function computeRows(assets, cfg, seasons) {
     const h = horizonLen(seasons, cfg.endSeason);
-    const benchSlots = allocateBenchSlots(cfg.slots, cfg.bench);
+    // On-field (+ FLX) only — bench excluded. Injury fill is next-man-up from
+    // the bench (last starter calibre), not the FA after deep benches fill.
     const flxSlots = allocateBenchSlots(
       cfg.slots,
       Number(cfg.slots && cfg.slots.FLX) || 0
@@ -2081,27 +2122,33 @@
       });
       const prevXp = a.prev && a.prev.xPoints ? a.prev.xPoints : null;
       const dxPoints = prevXp != null ? value - sumSlice(prevXp, h) : null;
-      return { asset: a, value, P, score, dxPoints, h };
+      const driver = attributeDriver(a, h);
+      const avg = weightedXAvg(a, h);
+      const eg = cumExpectedGames(a, Math.max(0, h - 1));
+      return { asset: a, value, P, score, dxPoints, driver, h, avg, eg };
     });
 
-    // Replacement = positional score at league depth, not the cut player's
-    // full multi-pos value. Using total value lets a thin-DEF / heavy-FWD
-    // dual (e.g. McKercher at Balanced h=3) set an inflated DEF baseline and
-    // crush pure defenders' VORP while MID duals look elite.
-    // FLX seats are allocated across POS_KEYS like bench (flexible depth).
+    // Cut by positional counting score at on-field depth; baseline is that
+    // cut player's rate (weightedXAvg), not their total points.
+    // Using total value for the cut lets thin-DEF / heavy-FWD duals inflate
+    // a position's ranking; rate baseline is what a coach gets for a miss.
     const baselines = {};
     POS_KEYS.forEach((p) => {
       const depth =
-        cfg.teams *
-        ((cfg.slots[p] || 0) + (benchSlots[p] || 0) + (flxSlots[p] || 0));
+        cfg.teams * ((cfg.slots[p] || 0) + (flxSlots[p] || 0));
       const ranked = enriched
-        .map((r) => ({ id: r.asset.id, score: r.score[p] }))
+        .map((r) => ({
+          id: r.asset.id,
+          score: r.score[p],
+          avg: r.avg
+        }))
         .sort((a, b) => b.score - a.score);
       if (depth <= 0 || !ranked.length) {
         baselines[p] = 0;
       } else {
         const idx = Math.min(depth, ranked.length) - 1;
-        baselines[p] = ranked[idx].score || 0;
+        const cutAvg = ranked[idx].avg;
+        baselines[p] = Number.isFinite(cutAvg) ? cutAvg : 0;
       }
     });
 
@@ -2111,12 +2158,14 @@
       // baselines by P[p] / sum(P). Otherwise DEF/MID DPP pays ~2× replacement
       // and can go deeply negative despite elite xValue (e.g. Max Holmes 2027).
       const sumP = POS_KEYS.reduce((s, p) => s + (r.P[p] || 0), 0);
-      let repl = 0;
+      let replAvg = 0;
       POS_KEYS.forEach((p) => {
         const w = sumP > 0 ? (r.P[p] || 0) / sumP : 0;
-        repl += w * baselines[p];
+        replAvg += w * baselines[p];
       });
-      const vorp = r.value - repl;
+      const avg = Number.isFinite(r.avg) ? r.avg : 0;
+      const eg = Number.isFinite(r.eg) ? r.eg : 0;
+      const vorp = (avg - replAvg) * eg;
       const a = r.asset;
       const last = Math.max(0, r.h - 1);
       return {
@@ -2133,10 +2182,10 @@
         value: r.value,
         vorp,
         dxPoints: r.dxPoints,
-        driver: a.delta && a.delta.driver,
+        driver: r.driver,
         event: (a.delta && a.delta.event) || (a.event) || null,
-        xAvg: weightedXAvg(a, r.h),
-        xGames: cumExpectedGames(a, last),
+        xAvg: r.avg,
+        xGames: r.eg,
         pListed: numAt(a.probListed, last),
         pDEF: r.P.DEF,
         pMID: r.P.MID,
@@ -6089,7 +6138,7 @@
           return {
             ...row,
             dxPoints: m.dxPoints != null ? m.dxPoints : row.dxPoints,
-            driver: m.driver || row.driver
+            driver: row.driver || m.driver
           };
         })
         .slice(0, 10);
@@ -6107,7 +6156,7 @@
           return {
             ...row,
             dxPoints: m.dxPoints != null ? m.dxPoints : row.dxPoints,
-            driver: m.driver || row.driver
+            driver: row.driver || m.driver
           };
         })
         .slice(0, 10);

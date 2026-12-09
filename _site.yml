@@ -4,8 +4,6 @@ exclude: ["functions", "functions/**"]
 navbar:
   title: "Stats By Jaiden"
   left:
-    - text: "Home"
-      href: index
     - text: "Fantasy"
       href: fantasy
     - text: "SuperCoach"
