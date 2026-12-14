@@ -3192,7 +3192,7 @@ flex-wrap: nowrap; overflow-x: auto; -webkit-overflow-scrolling: touch;
 <div id="futures-shell">
 <nav class="fd-subnav" aria-label="Draft futures sections">
 <button class="fd-tab-btn active" type="button" data-tab="pool">Pool</button>
-<button class="fd-tab-btn" type="button" data-tab="planner">Keepers</button>
+<button class="fd-tab-btn" type="button" data-tab="planner">Planner</button>
 <button class="fd-tab-btn" type="button" data-tab="teams">Teams</button>
 <button class="fd-tab-btn" type="button" data-tab="trades">Trades</button>
 <button class="fd-tab-btn" type="button" data-tab="ladder">Ladder</button>
@@ -3501,7 +3501,7 @@ Open your league on
   const STORAGE_URL =
     "https://firebasestorage.googleapis.com/v0/b/statsbyjaiden.firebasestorage.app/o/fantasy_draft_futures.json?alt=media";
   const HEADSHOT_BASE =
-    "https://s.afl.com.au/staticfile/AFL%20Tenant/AFL/Players/ChampIDImages/AFL/2026014/";
+    "https://s.afl.com.au/staticfile/AFL%20Tenant/AFL/Players/ChampIDImages/AFL/2027014/";
 
   const OWNER_FA = "__FA__";
   const AFL_IMPORT_FN_URL =
@@ -3725,8 +3725,6 @@ Open your league on
     planner: {
       /** null = auto lens ranking; string[] = locked keep ids */
       lockedIds: null,
-      /** Season view tab index */
-      seasonView: 0,
       /** Selected kept id waiting to swap with a cut */
       swapKeepId: null
     },
@@ -5555,6 +5553,46 @@ Open your league on
     return out;
   }
 
+  /** Leave-one-out driver over horizon h; xGames≡0 → Games (degenerate product). */
+  function attributeDriver(a, h) {
+    if (!a || !a.prev) return (a && a.delta && a.delta.driver) || null;
+    const n = Math.max(0, h | 0);
+    if (!n) return (a.delta && a.delta.driver) || null;
+    const slice = (arr) => {
+      const out = [];
+      for (let i = 0; i < n; i++) out.push(Number(arr && arr[i]) || 0);
+      return out;
+    };
+    const pl = slice(a.probListed);
+    const xg = slice(a.xGames);
+    const xa = slice(a.xAvg);
+    const pl0 = slice(a.prev.probListed);
+    const xg0 = slice(a.prev.xGames);
+    const xa0 = slice(a.prev.xAvg);
+    const sum = (xs) => xs.reduce((s, v) => s + v, 0);
+    if (sum(xg) <= 1e-9) return "xGames";
+    const prodSum = (a1, a2, a3) => {
+      let s = 0;
+      for (let i = 0; i < n; i++) s += a1[i] * a2[i] * a3[i];
+      return s;
+    };
+    const cur = prodSum(pl, xg, xa);
+    const ds = {
+      probListed: Math.abs(cur - prodSum(pl0, xg, xa)),
+      xGames: Math.abs(cur - prodSum(pl, xg0, xa)),
+      xAvg: Math.abs(cur - prodSum(pl, xg, xa0))
+    };
+    let best = "probListed";
+    let bestV = -1;
+    Object.keys(ds).forEach((k) => {
+      if (ds[k] > bestV) {
+        bestV = ds[k];
+        best = k;
+      }
+    });
+    return best;
+  }
+
   function computeRows(assets, cfg, seasons) {
     const h = horizonLen(seasons, cfg.endSeason);
     // On-field (+ FLX) only — bench excluded. Injury fill is next-man-up from
@@ -5573,9 +5611,10 @@ Open your league on
       });
       const prevXp = a.prev && a.prev.xPoints ? a.prev.xPoints : null;
       const dxPoints = prevXp != null ? value - sumSlice(prevXp, h) : null;
+      const driver = attributeDriver(a, h);
       const avg = weightedXAvg(a, h);
       const eg = cumExpectedGames(a, Math.max(0, h - 1));
-      return { asset: a, value, P, score, dxPoints, h, avg, eg };
+      return { asset: a, value, P, score, dxPoints, driver, h, avg, eg };
     });
 
     // Cut by positional counting score at on-field depth; baseline is that
@@ -5632,7 +5671,7 @@ Open your league on
         value: r.value,
         vorp,
         dxPoints: r.dxPoints,
-        driver: a.delta && a.delta.driver,
+        driver: r.driver,
         event: (a.delta && a.delta.event) || (a.event) || null,
         xAvg: r.avg,
         xGames: r.eg,
@@ -6700,16 +6739,26 @@ Open your league on
     return out;
   }
 
+  /**
+   * Team strategy: my team = lens chosen on Pool/Planner; others = implied
+   * from trajectory side (contend/buy → Win now, sell → Long-term, else Balanced).
+   */
+  function teamStrategyLabel(owner, cfg) {
+    const c = cfg || state.cfg;
+    if (c && c.myTeam && owner === c.myTeam) {
+      const preset = LENS_PRESETS[c.lens] || LENS_PRESETS.balanced;
+      return preset.label;
+    }
+    const side = PLAN_TRADE_SIDE[planCategory(owner)] || "mid";
+    if (side === "contend" || side === "buy") return LENS_PRESETS.win_now.label;
+    if (side === "sell") return LENS_PRESETS.long_term.label;
+    return LENS_PRESETS.balanced.label;
+  }
+
   function teamPlanLabelHtml(owner) {
-    const lab = state.teamLabels && state.teamLabels[owner];
-    if (!lab || !lab.label) return "";
-    return (
-      '<div class="lt-team-plan" title="' +
-      escapeHtml(lab.category || "") +
-      '">' +
-      escapeHtml(lab.label) +
-      "</div>"
-    );
+    const label = teamStrategyLabel(owner);
+    if (!label) return "";
+    return '<div class="lt-team-plan">' + escapeHtml(label) + "</div>";
   }
 
   function sortBySeasonXp(a, b, yearIdx) {
@@ -7026,13 +7075,10 @@ Open your league on
     return { kept, cut, keptSet };
   }
 
-  function keeperSelectRowHtml(r, yi, opts) {
+  function keeperSelectRowHtml(r, opts) {
     const o = opts || {};
     const selected = !!o.selected;
     const belowCut = !!o.belowCut;
-    const withXp = Object.assign({}, r, {
-      xPoints: seasonXPoints(r, yi)
-    });
     return (
       '<button type="button" class="tc-asset-btn fp-keep-btn' +
       (selected ? " is-selected" : "") +
@@ -7042,38 +7088,8 @@ Open your league on
       '" data-fp-side="' +
       escapeHtml(o.side || "keep") +
       '">' +
-      tradePlayerRowHtml(withXp, belowCut) +
+      tradePlayerRowHtml(r, belowCut, true) +
       "</button>"
-    );
-  }
-
-  function marginalKeepWhy(kept, cut) {
-    if (!kept || !kept.length || !cut || !cut.length) return "";
-    const marginal = kept
-      .slice()
-      .sort((a, b) => (a.vorp || 0) - (b.vorp || 0))[0];
-    const topCut = cut
-      .slice()
-      .sort((a, b) => (b.vorp || 0) - (a.vorp || 0))[0];
-    if (!marginal || !topCut) return "";
-    const dv = Math.round((Number(marginal.vorp) || 0) - (Number(topCut.vorp) || 0));
-    if (dv >= 0) {
-      return (
-        marginal.name +
-        " beats " +
-        topCut.name +
-        " by " +
-        fmtSigned(dv) +
-        " VORP under your lens."
-      );
-    }
-    return (
-      topCut.name +
-      " is " +
-      fmtSigned(-dv) +
-      " VORP ahead of " +
-      marginal.name +
-      " — tap to swap."
     );
   }
 
@@ -7108,22 +7124,20 @@ Open your league on
       el.innerHTML = "<p class='muted'>No seasons available.</p>";
       return;
     }
-    if (state.planner.seasonView >= yearSeasons.length) {
-      state.planner.seasonView = 0;
-    }
-    const yi = state.planner.seasonView | 0;
-    const lCfg = lensCfg(cfg, yearSeasons);
+    // Season switcher removed: planner reads the first season; lens sets the horizon.
+    const yi = 0;
     const mCfg = marketCfg(cfg, yearSeasons);
 
     const roster = lensRows.filter(
       (r) => r.owner === myTeam && r.type !== "pick"
     );
-    let split;
-    if (state.planner.lockedIds && state.planner.lockedIds.length) {
-      split = applyManualKeepSplit(roster, state.planner.lockedIds, cutN);
-    } else {
-      split = splitRosterByKeepers(roster, lCfg, myTeam, cutOn);
-    }
+    // Keep/cut strictly by lens VORP so the numbers on screen match the cut line.
+    const keepN = cutOn && cutN > 0 ? cutN : roster.length;
+    const split = applyManualKeepSplit(
+      roster,
+      state.planner.lockedIds || [],
+      keepN
+    );
     const keepers = split.kept;
     const cuts = split.cut || [];
     const locked = !!(state.planner.lockedIds && state.planner.lockedIds.length);
@@ -7142,32 +7156,17 @@ Open your league on
       (p) => p.owner === myTeam && (p.seasonIdx == null || p.seasonIdx === yi)
     );
 
-    const lab = state.teamLabels && state.teamLabels[myTeam];
-    const why = !locked ? marginalKeepWhy(keepers, cuts) : "";
-
-    const seasonTabs = yearSeasons
-      .map((y, i) => {
-        return (
-          '<button type="button" class="fp-year-tab' +
-          (i === yi ? " active" : "") +
-          '" data-fp-year="' +
-          i +
-          '">' +
-          y +
-          "</button>"
-        );
-      })
-      .join("");
+    const stratLabel = teamStrategyLabel(myTeam, cfg);
 
     const leftRows = keepers
       .slice()
       .sort(
         (a, b) =>
           (b.vorp || 0) - (a.vorp || 0) ||
-          seasonXPoints(b, yi) - seasonXPoints(a, yi)
+          (a.name || "").localeCompare(b.name || "")
       )
       .map((r) =>
-        keeperSelectRowHtml(r, yi, {
+        keeperSelectRowHtml(r, {
           side: "keep",
           selected: state.planner.swapKeepId === r.id,
           belowCut: false
@@ -7185,10 +7184,10 @@ Open your league on
               .sort(
                 (a, b) =>
                   (b.vorp || 0) - (a.vorp || 0) ||
-                  seasonXPoints(b, yi) - seasonXPoints(a, yi)
+                  (a.name || "").localeCompare(b.name || "")
               )
               .map((r) =>
-                keeperSelectRowHtml(r, yi, {
+                keeperSelectRowHtml(r, {
                   side: "cut",
                   selected: false,
                   belowCut: true
@@ -7247,8 +7246,8 @@ Open your league on
       '<div class="fp-keep-head">' +
       '<div class="fp-keep-title-row">' +
       '<h3 class="fp-head-title">My team: Keepers</h3>' +
-      (lab && lab.label
-        ? '<span class="fp-head-tag">' + escapeHtml(lab.label) + "</span>"
+      (stratLabel
+        ? '<span class="fp-head-tag">' + escapeHtml(stratLabel) + "</span>"
         : "") +
       '<span class="fp-head-best">' +
       escapeHtml(myTeam) +
@@ -7257,10 +7256,6 @@ Open your league on
       '<div class="fd-lens-control" id="fd-lens-planner">' +
       lensControlInnerHtml(cfg) +
       "</div>" +
-      '<div class="fp-year-tabs" role="tablist">' +
-      seasonTabs +
-      "</div>" +
-      (why ? '<p class="fp-why muted">' + escapeHtml(why) + "</p>" : "") +
       '<div class="fp-keep-actions">' +
       (locked
         ? '<button type="button" class="tc-btn" data-fp-action="unlock">Unlock keepers</button>'
@@ -7325,20 +7320,10 @@ Open your league on
     }
     el.dataset.fpBound = "1";
     el.onclick = function (e) {
-      const t = e.target && e.target.closest ? e.target.closest("[data-fp-action], [data-fp-year], [data-fp-id], [data-lens]") : null;
+      const t = e.target && e.target.closest ? e.target.closest("[data-fp-action], [data-fp-id], [data-lens]") : null;
       if (!t) return;
       if (t.getAttribute("data-lens")) {
         setLens(t.getAttribute("data-lens"));
-        return;
-      }
-      if (t.hasAttribute("data-fp-year")) {
-        state.planner.seasonView = parseInt(t.getAttribute("data-fp-year"), 10) || 0;
-        renderTeamPlanner(
-          state.rowsLens,
-          state.rowsMarket,
-          state.league,
-          state.cfg
-        );
         return;
       }
       const action = t.getAttribute("data-fp-action");
@@ -8678,7 +8663,7 @@ Open your league on
     );
   }
 
-  function tradePlayerRowHtml(r, belowCut) {
+  function tradePlayerRowHtml(r, belowCut, showVorp) {
     const abbr = r.teamAbbr || r.club || "";
     const teamChip = abbr
       ? '<span class="fd-team-chip fd-team-' +
@@ -8703,9 +8688,13 @@ Open your league on
       posChipsHtml(displayPos(r)) +
       "</div>" +
       "</div>" +
-      '<div class="lt-player-vorp" title="xPoints">' +
+      '<div class="lt-player-vorp" title="' +
+      (showVorp ? "VORP" : "xPoints") +
+      '">' +
       fmtInt(
-        r.xPoints != null
+        showVorp
+          ? Number(r.vorp) || 0
+          : r.xPoints != null
           ? r.xPoints
           : yearPtsTotal(yearPointsForRow(r, (state.seasons || []).length))
       ) +
@@ -9588,7 +9577,7 @@ Open your league on
           return {
             ...row,
             dxPoints: m.dxPoints != null ? m.dxPoints : row.dxPoints,
-            driver: m.driver || row.driver
+            driver: row.driver || m.driver
           };
         })
         .slice(0, 10);
@@ -9606,7 +9595,7 @@ Open your league on
           return {
             ...row,
             dxPoints: m.dxPoints != null ? m.dxPoints : row.dxPoints,
-            driver: m.driver || row.driver
+            driver: row.driver || m.driver
           };
         })
         .slice(0, 10);
