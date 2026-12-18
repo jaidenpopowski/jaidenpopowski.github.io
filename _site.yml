@@ -6,6 +6,8 @@ navbar:
   left:
     - text: "Fantasy"
       href: fantasy
+    - text: "Draft"
+      href: fantasy_draft_futures
     - text: "SuperCoach"
       href: supercoach
     - text: "AFLW"

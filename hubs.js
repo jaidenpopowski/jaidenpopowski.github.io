@@ -21,7 +21,7 @@ function headshot(playerId, league, photoUrl) {
   const path =
     league === "aflw"
       ? `AFLW/2026264/${id}.png`
-      : `AFL/2026014/${id}.png`;
+      : `AFL/2027014/${id}.png`;
   const primary = id
     ? `https://s.afl.com.au/staticfile/AFL%20Tenant/AFL/Players/ChampIDImages/${path}?im=Resize=(50,50)`
     : String(photoUrl);
