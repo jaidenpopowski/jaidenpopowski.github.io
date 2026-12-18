@@ -5593,6 +5593,56 @@ Open your league on
     return best;
   }
 
+  /** Pseudo-games prior: low-availability rates shrink toward replacement. */
+  const VORP_SHRINK_GAMES = 20;
+
+  /** Per-year counting score for one position (pListed × xGamesPOS × xAvg). */
+  function yearPosScore(asset, pos, i) {
+    const xg = asset["xGames" + pos];
+    const pl = asset.probListed;
+    const xa = asset.xAvg;
+    if (!xg || !pl || !xa) return 0;
+    return (Number(pl[i]) || 0) * (Number(xg[i]) || 0) * (Number(xa[i]) || 0);
+  }
+
+  /**
+   * Replacement rate for one position: each horizon year, rank players by
+   * that year's counting score, take the on-field cut player's xAvg, then
+   * average across years. Stops the baseline swinging with horizon length.
+   */
+  function stableCutBaseline(assets, pos, h, depth) {
+    if (depth <= 0 || !assets.length) return 0;
+    const rates = [];
+    for (let i = 0; i < h; i++) {
+      const ranked = assets
+        .map((a) => ({
+          s: yearPosScore(a, pos, i),
+          xa: Number(a.xAvg && a.xAvg[i])
+        }))
+        .filter((r) => Number.isFinite(r.xa) && r.s > 0)
+        .sort((x, y) => y.s - x.s);
+      if (ranked.length < depth) continue;
+      rates.push(ranked[depth - 1].xa);
+    }
+    return rates.length ? rates.reduce((s, v) => s + v, 0) / rates.length : 0;
+  }
+
+  /** Games-weighted xAvg over horizon, shrunk toward replacement rate. */
+  function shrunkRate(asset, h, replAvg) {
+    let gSum = 0;
+    let wSum = 0;
+    for (let i = 0; i < h; i++) {
+      const xa = Number(asset.xAvg && asset.xAvg[i]);
+      const pl = Number(asset.probListed && asset.probListed[i]) || 0;
+      const xg = Number(asset.xGames && asset.xGames[i]) || 0;
+      const g = pl * xg;
+      if (!Number.isFinite(xa) || g <= 0) continue;
+      gSum += g;
+      wSum += g * xa;
+    }
+    return (wSum + VORP_SHRINK_GAMES * replAvg) / (gSum + VORP_SHRINK_GAMES);
+  }
+
   function computeRows(assets, cfg, seasons) {
     const h = horizonLen(seasons, cfg.endSeason);
     // On-field (+ FLX) only — bench excluded. Injury fill is next-man-up from
@@ -5605,40 +5655,19 @@ Open your league on
     const enriched = assets.map((a) => {
       const value = sumSlice(a.xPoints, h);
       const P = assetPosWeights(a, h);
-      const score = {};
-      POS_KEYS.forEach((p) => {
-        score[p] = posScore(a, p, h);
-      });
       const prevXp = a.prev && a.prev.xPoints ? a.prev.xPoints : null;
       const dxPoints = prevXp != null ? value - sumSlice(prevXp, h) : null;
       const driver = attributeDriver(a, h);
       const avg = weightedXAvg(a, h);
       const eg = cumExpectedGames(a, Math.max(0, h - 1));
-      return { asset: a, value, P, score, dxPoints, driver, h, avg, eg };
+      return { asset: a, value, P, dxPoints, driver, h, avg, eg };
     });
 
-    // Cut by positional counting score at on-field depth; baseline is that
-    // cut player's rate (weightedXAvg), not their total points.
-    // Using total value for the cut lets thin-DEF / heavy-FWD duals inflate
-    // a position's ranking; rate baseline is what a coach gets for a miss.
+    // Replacement rate per position: stable per-year on-field cut.
     const baselines = {};
     POS_KEYS.forEach((p) => {
-      const depth =
-        cfg.teams * ((cfg.slots[p] || 0) + (flxSlots[p] || 0));
-      const ranked = enriched
-        .map((r) => ({
-          id: r.asset.id,
-          score: r.score[p],
-          avg: r.avg
-        }))
-        .sort((a, b) => b.score - a.score);
-      if (depth <= 0 || !ranked.length) {
-        baselines[p] = 0;
-      } else {
-        const idx = Math.min(depth, ranked.length) - 1;
-        const cutAvg = ranked[idx].avg;
-        baselines[p] = Number.isFinite(cutAvg) ? cutAvg : 0;
-      }
+      const depth = cfg.teams * ((cfg.slots[p] || 0) + (flxSlots[p] || 0));
+      baselines[p] = stableCutBaseline(assets, p, h, depth);
     });
 
     return enriched.map((r) => {
@@ -5652,9 +5681,9 @@ Open your league on
         const w = sumP > 0 ? (r.P[p] || 0) / sumP : 0;
         replAvg += w * baselines[p];
       });
-      const avg = Number.isFinite(r.avg) ? r.avg : 0;
       const eg = Number.isFinite(r.eg) ? r.eg : 0;
-      const vorp = (avg - replAvg) * eg;
+      const shrunk = shrunkRate(r.asset, r.h, replAvg);
+      const vorp = (shrunk - replAvg) * eg;
       const a = r.asset;
       const last = Math.max(0, r.h - 1);
       return {
@@ -7093,6 +7122,14 @@ Open your league on
     );
   }
 
+  /** Settings "Keepers finalised" (keeper leagues): keeper cut is off, draft plan shows. */
+  function keepersFinalised(cfg) {
+    const lt =
+      cfg.leagueType ||
+      (state.league && state.league.platform && state.league.platform.leagueType);
+    return lt === "keeper" && resolveKeeperCut(cfg, state.data, state.seasons) === false;
+  }
+
   /**
    * Keepers tab: left = my post-cut roster (lens); right = cuts or draft plan.
    * rowsLens = my ranking; rowsMarket = other teams / FA / picks (stable).
@@ -7117,7 +7154,7 @@ Open your league on
       return;
     }
 
-    const cutOn = resolveKeeperCut(cfg, state.data, state.seasons);
+    const finalised = keepersFinalised(cfg);
     const cutN = Math.max(0, Number(cfg.keeperCount) || 0);
     const yearSeasons = state.seasons.slice();
     if (!yearSeasons.length) {
@@ -7132,7 +7169,7 @@ Open your league on
       (r) => r.owner === myTeam && r.type !== "pick"
     );
     // Keep/cut strictly by lens VORP so the numbers on screen match the cut line.
-    const keepN = cutOn && cutN > 0 ? cutN : roster.length;
+    const keepN = cutN > 0 ? cutN : roster.length;
     const split = applyManualKeepSplit(
       roster,
       state.planner.lockedIds || [],
@@ -7140,13 +7177,15 @@ Open your league on
     );
     const keepers = split.kept;
     const cuts = split.cut || [];
-    const locked = !!(state.planner.lockedIds && state.planner.lockedIds.length);
+    const locked = finalised;
 
     // Draft plan uses market FA / pick proxies so lens changes don't reshuffle the pool.
-    const unowned = unownedAfterCuts(marketRows, league, mCfg);
+    // Draft plan always runs with the cut on (picks = roster − keepers), even when finalised.
+    const pickCfg = finalised ? Object.assign({}, mCfg, { keeperCut: true }) : mCfg;
+    const unowned = unownedAfterCuts(marketRows, league, pickCfg);
     const allPicks = buildKeeperDraftPicks(
       unowned,
-      mCfg,
+      pickCfg,
       yearSeasons,
       marketRows,
       league,
@@ -7256,14 +7295,9 @@ Open your league on
       '<div class="fd-lens-control" id="fd-lens-planner">' +
       lensControlInnerHtml(cfg) +
       "</div>" +
-      '<div class="fp-keep-actions">' +
-      (locked
-        ? '<button type="button" class="tc-btn" data-fp-action="unlock">Unlock keepers</button>'
-        : '<button type="button" class="tc-btn tc-btn-primary" data-fp-action="lock">Lock keepers</button>') +
-      (state.planner.swapKeepId
-        ? '<span class="muted">Tap a cut to swap</span>'
+      (state.planner.swapKeepId && !locked
+        ? '<div class="fp-keep-actions"><span class="muted">Tap a cut to swap</span></div>'
         : "") +
-      "</div>" +
       "</div>" +
       '<div class="fp-keep-grid">' +
       '<section class="fp-keep-col">' +
@@ -7320,38 +7354,15 @@ Open your league on
     }
     el.dataset.fpBound = "1";
     el.onclick = function (e) {
-      const t = e.target && e.target.closest ? e.target.closest("[data-fp-action], [data-fp-id], [data-lens]") : null;
+      const t = e.target && e.target.closest ? e.target.closest("[data-fp-id], [data-lens]") : null;
       if (!t) return;
       if (t.getAttribute("data-lens")) {
         setLens(t.getAttribute("data-lens"));
         return;
       }
-      const action = t.getAttribute("data-fp-action");
-      if (action === "lock") {
-        state.planner.lockedIds = (keepers || []).map((r) => r.id);
-        state.planner.swapKeepId = null;
-        renderTeamPlanner(
-          state.rowsLens,
-          state.rowsMarket,
-          state.league,
-          state.cfg
-        );
-        return;
-      }
-      if (action === "unlock") {
-        state.planner.lockedIds = null;
-        state.planner.swapKeepId = null;
-        renderTeamPlanner(
-          state.rowsLens,
-          state.rowsMarket,
-          state.league,
-          state.cfg
-        );
-        return;
-      }
       const id = t.getAttribute("data-fp-id");
       const side = t.getAttribute("data-fp-side");
-      if (!id || state.planner.lockedIds) return;
+      if (!id || keepersFinalised(state.cfg)) return;
       if (side === "keep") {
         state.planner.swapKeepId =
           state.planner.swapKeepId === id ? null : id;
